@@ -6,6 +6,7 @@
 
 #include <QtCore/QDebug>
 #include <QtCore/QFile>
+#include <QtCore/QStringList>
 #include <QtCore/QTime>
 #include <QtCore/QTimer>
 #include <QtCore/QVariant>
@@ -26,8 +27,74 @@
 
 #include <QWKWidgets/widgetwindowagent.h>
 
+#ifdef Q_OS_WIN
+#  include <QtCore/qt_windows.h>
+#endif
+
 #include <widgetframe/windowbar.h>
 #include <widgetframe/windowbutton.h>
+
+#ifdef Q_OS_WIN
+static QString nativeRectToString(const RECT &rect) {
+    return QStringLiteral("l:%1 t:%2 r:%3 b:%4 w:%5 h:%6")
+        .arg(rect.left)
+        .arg(rect.top)
+        .arg(rect.right)
+        .arg(rect.bottom)
+        .arg(rect.right - rect.left)
+        .arg(rect.bottom - rect.top);
+}
+
+static QString nativePointToString(const POINT &point) {
+    return QStringLiteral("x:%1 y:%2").arg(point.x).arg(point.y);
+}
+
+static QString windowPosFlagsToString(UINT flags) {
+    QStringList names;
+    const auto addFlag = [&names, flags](UINT flag, const char *name) {
+        if (flags & flag) {
+            names.append(QString::fromLatin1(name));
+        }
+    };
+
+    addFlag(SWP_NOSIZE, "SWP_NOSIZE");
+    addFlag(SWP_NOMOVE, "SWP_NOMOVE");
+    addFlag(SWP_NOZORDER, "SWP_NOZORDER");
+    addFlag(SWP_NOREDRAW, "SWP_NOREDRAW");
+    addFlag(SWP_NOACTIVATE, "SWP_NOACTIVATE");
+    addFlag(SWP_FRAMECHANGED, "SWP_FRAMECHANGED");
+    addFlag(SWP_SHOWWINDOW, "SWP_SHOWWINDOW");
+    addFlag(SWP_HIDEWINDOW, "SWP_HIDEWINDOW");
+    addFlag(SWP_NOCOPYBITS, "SWP_NOCOPYBITS");
+    addFlag(SWP_NOOWNERZORDER, "SWP_NOOWNERZORDER");
+    addFlag(SWP_NOSENDCHANGING, "SWP_NOSENDCHANGING");
+    addFlag(SWP_DEFERERASE, "SWP_DEFERERASE");
+    addFlag(SWP_ASYNCWINDOWPOS, "SWP_ASYNCWINDOWPOS");
+
+    return names.isEmpty() ? QStringLiteral("none") : names.join(QLatin1Char('|'));
+}
+
+static void dumpNativeAndQtGeometry(const char *stage, HWND hwnd, const QWidget *widget) {
+    RECT windowRect{};
+    RECT clientRect{};
+    POINT clientOrigin{};
+    const bool hasWindowRect = ::GetWindowRect(hwnd, &windowRect) != FALSE;
+    const bool hasClientRect = ::GetClientRect(hwnd, &clientRect) != FALSE;
+    const bool hasClientOrigin = ::ClientToScreen(hwnd, &clientOrigin) != FALSE;
+
+    qInfo().noquote() << "[NativeTrace]" << stage
+                      << "hwnd=0x" + QString::number(reinterpret_cast<quintptr>(hwnd), 16)
+                      << "windowRect="
+                      << (hasWindowRect ? nativeRectToString(windowRect) : QStringLiteral("<failed>"))
+                      << "clientRect="
+                      << (hasClientRect ? nativeRectToString(clientRect) : QStringLiteral("<failed>"))
+                      << "clientOrigin="
+                      << (hasClientOrigin ? nativePointToString(clientOrigin) : QStringLiteral("<failed>"))
+                      << "qtGeometry=" << widget->geometry()
+                      << "qtFrameGeometry=" << widget->frameGeometry()
+                      << "devicePixelRatio=" << widget->devicePixelRatioF();
+}
+#endif
 
 class ClockWidget : public QLabel {
 public:
@@ -68,6 +135,33 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     // setFixedHeight(600);
     // windowAgent->centralize();
+    if (qEnvironmentVariableIsSet("QWK_PIN_DRIFT_TEST")) {
+        QTimer::singleShot(0, this, [this]() {
+            const auto pinButton = findChild<QPushButton*>(QStringLiteral("pin-button"));
+            if (!pinButton) {
+                qFatal("Pin button not found");
+            }
+            const QRect initialFrame = frameGeometry();
+            const WId initialWinId = internalWinId();
+            qInfo() << "PIN_DRIFT" << 0 << initialWinId << geometry() << initialFrame;
+            auto iteration = new int(0);
+            auto timer = new QTimer(this);
+            connect(timer, &QTimer::timeout, this, [this, pinButton, initialFrame, initialWinId,
+                iteration, timer]() {
+                    pinButton->click();
+                    ++*iteration;
+                    qInfo() << "PIN_DRIFT" << *iteration << internalWinId() << geometry()
+                        << frameGeometry() << "delta" << frameGeometry().topLeft() - initialFrame.topLeft()
+                        << "same-hwnd" << (internalWinId() == initialWinId);
+                    if (*iteration == 3) {
+                        timer->stop();
+                        delete iteration;
+                        QCoreApplication::quit();
+                    }
+                });
+            timer->start(100);
+            });
+    }
 }
 
 static inline void emulateLeaveEvent(QWidget *widget) {
@@ -133,6 +227,60 @@ bool MainWindow::event(QEvent *event) {
     }
     return QMainWindow::event(event);
 }
+
+#ifdef Q_OS_WIN
+#  if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr *result) {
+#  else
+bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, long *result) {
+#  endif
+    auto msg = static_cast<MSG *>(message);
+    if (!msg) {
+        return QMainWindow::nativeEvent(eventType, message, result);
+    }
+
+    switch (msg->message) {
+        case WM_NCCALCSIZE: {
+            qInfo().noquote() << "[NativeTrace] MainWindow::nativeEvent WM_NCCALCSIZE"
+                              << "wParam=" << Qt::hex << msg->wParam << Qt::dec;
+            if (msg->wParam == TRUE) {
+                const auto params = reinterpret_cast<NCCALCSIZE_PARAMS *>(msg->lParam);
+                qInfo().noquote() << "[NativeTrace]   proposed="
+                                  << nativeRectToString(params->rgrc[0])
+                                  << "oldWindow=" << nativeRectToString(params->rgrc[1])
+                                  << "oldClient=" << nativeRectToString(params->rgrc[2]);
+            } else {
+                const auto rect = reinterpret_cast<RECT *>(msg->lParam);
+                qInfo().noquote() << "[NativeTrace]   proposed="
+                                  << nativeRectToString(*rect);
+            }
+            dumpNativeAndQtGeometry("during WM_NCCALCSIZE", msg->hwnd, this);
+            break;
+        }
+
+        case WM_WINDOWPOSCHANGING:
+        case WM_WINDOWPOSCHANGED: {
+            const auto pos = reinterpret_cast<WINDOWPOS *>(msg->lParam);
+            const char *messageName =
+                msg->message == WM_WINDOWPOSCHANGING ? "WM_WINDOWPOSCHANGING" : "WM_WINDOWPOSCHANGED";
+            qInfo().noquote() << "[NativeTrace]" << messageName
+                              << "x=" << pos->x << "y=" << pos->y
+                              << "cx=" << pos->cx << "cy=" << pos->cy
+                              << "hwndInsertAfter=0x"
+                                     + QString::number(reinterpret_cast<quintptr>(pos->hwndInsertAfter), 16)
+                              << "flags=0x" + QString::number(pos->flags, 16)
+                              << windowPosFlagsToString(pos->flags);
+            dumpNativeAndQtGeometry(messageName, msg->hwnd, this);
+            break;
+        }
+
+        default:
+            break;
+    }
+
+    return QMainWindow::nativeEvent(eventType, message, result);
+}
+#endif
 
 void MainWindow::installWindowAgent() {
     // 1. Setup window agent
@@ -434,8 +582,28 @@ void MainWindow::installWindowAgent() {
         if (isHidden() || isMinimized() || isMaximized() || isFullScreen()) {
             return;
         }
+#ifdef Q_OS_WIN
+        qInfo().noquote() << "[PinTrace] pinRequested"
+                          << "pin=" << pin
+                          << "hasStayOnTopFlagBefore="
+                          << windowFlags().testFlag(Qt::WindowStaysOnTopHint);
+        dumpNativeAndQtGeometry("pinRequested before setWindowFlag",
+                                reinterpret_cast<HWND>(internalWinId()), this);
+#endif
         setWindowFlag(Qt::WindowStaysOnTopHint, pin);
+#ifdef Q_OS_WIN
+        qInfo().noquote() << "[PinTrace] after setWindowFlag"
+                          << "pin=" << pin
+                          << "hasStayOnTopFlagAfter="
+                          << windowFlags().testFlag(Qt::WindowStaysOnTopHint);
+        dumpNativeAndQtGeometry("pinRequested after setWindowFlag",
+                                reinterpret_cast<HWND>(internalWinId()), this);
+#endif
         show();
+#ifdef Q_OS_WIN
+        dumpNativeAndQtGeometry("pinRequested after show", reinterpret_cast<HWND>(internalWinId()),
+                                this);
+#endif
         pinButton->setChecked(pin);
     });
     connect(windowBar, &QWK::WindowBar::minimizeRequested, this, &QWidget::showMinimized);

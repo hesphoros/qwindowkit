@@ -8,8 +8,10 @@
 
 #include <QtCore/QAbstractEventDispatcher>
 #include <QtCore/QDateTime>
+#include <QtCore/QDebug>
 #include <QtCore/QHash>
 #include <QtCore/QScopeGuard>
+#include <QtCore/QStringList>
 #include <QtCore/QTimer>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QPainter>
@@ -72,6 +74,88 @@ namespace QWK {
     // Original Qt window proc function
     static WNDPROC g_qtWindowProc = nullptr;
 
+    static inline bool isNativeTraceEnabled() {
+        static const bool enabled = qEnvironmentVariableIsSet("QWK_NATIVE_TRACE");
+        return enabled;
+    }
+
+    static QString traceRect(const RECT &rect) {
+        return QStringLiteral("l:%1 t:%2 r:%3 b:%4 w:%5 h:%6")
+            .arg(rect.left)
+            .arg(rect.top)
+            .arg(rect.right)
+            .arg(rect.bottom)
+            .arg(rect.right - rect.left)
+            .arg(rect.bottom - rect.top);
+    }
+
+    static QString tracePoint(const POINT &point) {
+        return QStringLiteral("x:%1 y:%2").arg(point.x).arg(point.y);
+    }
+
+    static QString traceWindowPosFlags(UINT flags) {
+        QStringList names;
+        const auto addFlag = [&names, flags](UINT flag, const char *name) {
+            if (flags & flag) {
+                names.append(QString::fromLatin1(name));
+            }
+        };
+
+        addFlag(SWP_NOSIZE, "SWP_NOSIZE");
+        addFlag(SWP_NOMOVE, "SWP_NOMOVE");
+        addFlag(SWP_NOZORDER, "SWP_NOZORDER");
+        addFlag(SWP_NOREDRAW, "SWP_NOREDRAW");
+        addFlag(SWP_NOACTIVATE, "SWP_NOACTIVATE");
+        addFlag(SWP_FRAMECHANGED, "SWP_FRAMECHANGED");
+        addFlag(SWP_SHOWWINDOW, "SWP_SHOWWINDOW");
+        addFlag(SWP_HIDEWINDOW, "SWP_HIDEWINDOW");
+        addFlag(SWP_NOCOPYBITS, "SWP_NOCOPYBITS");
+        addFlag(SWP_NOOWNERZORDER, "SWP_NOOWNERZORDER");
+        addFlag(SWP_NOSENDCHANGING, "SWP_NOSENDCHANGING");
+        addFlag(SWP_DEFERERASE, "SWP_DEFERERASE");
+        addFlag(SWP_ASYNCWINDOWPOS, "SWP_ASYNCWINDOWPOS");
+
+        return names.isEmpty() ? QStringLiteral("none") : names.join(QLatin1Char('|'));
+    }
+
+    static void traceWindowGeometry(const char *stage, HWND hwnd) {
+        if (!isNativeTraceEnabled()) {
+            return;
+        }
+
+        RECT windowRect{};
+        RECT clientRect{};
+        POINT clientOrigin{};
+        const bool hasWindowRect = ::GetWindowRect(hwnd, &windowRect) != FALSE;
+        const bool hasClientRect = ::GetClientRect(hwnd, &clientRect) != FALSE;
+        const bool hasClientOrigin = ::ClientToScreen(hwnd, &clientOrigin) != FALSE;
+
+        qInfo().noquote() << "[QWKNativeTrace]" << stage
+                          << "hwnd=0x" + QString::number(reinterpret_cast<quintptr>(hwnd), 16)
+                          << "windowRect="
+                          << (hasWindowRect ? traceRect(windowRect) : QStringLiteral("<failed>"))
+                          << "clientRect="
+                          << (hasClientRect ? traceRect(clientRect) : QStringLiteral("<failed>"))
+                          << "clientOrigin="
+                          << (hasClientOrigin ? tracePoint(clientOrigin) : QStringLiteral("<failed>"));
+    }
+
+    static void traceWindowPosMessage(const char *stage, HWND hwnd, const WINDOWPOS *pos) {
+        if (!isNativeTraceEnabled()) {
+            return;
+        }
+
+        qInfo().noquote() << "[QWKNativeTrace]" << stage
+                          << "hwnd=0x" + QString::number(reinterpret_cast<quintptr>(hwnd), 16)
+                          << "x=" << pos->x << "y=" << pos->y
+                          << "cx=" << pos->cx << "cy=" << pos->cy
+                          << "hwndInsertAfter=0x"
+                                 + QString::number(reinterpret_cast<quintptr>(pos->hwndInsertAfter), 16)
+                          << "flags=0x" + QString::number(pos->flags, 16)
+                          << traceWindowPosFlags(pos->flags);
+        traceWindowGeometry(stage, hwnd);
+    }
+
     static inline bool
 #if !QWINDOWKIT_CONFIG(ENABLE_WINDOWS_SYSTEM_BORDERS)
         constexpr
@@ -89,9 +173,11 @@ namespace QWK {
 
     static inline void triggerFrameChange(HWND hwnd) {
         Q_ASSERT(hwnd);
+        traceWindowGeometry("triggerFrameChange before", hwnd);
         ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
                            SWP_FRAMECHANGED);
+        traceWindowGeometry("triggerFrameChange after", hwnd);
     }
 
     static void setInternalWindowFrameMargins(QWindow *window, const QMargins &margins) {
@@ -521,10 +607,29 @@ namespace QWK {
                     // https://github.com/qt/qtbase/blob/e26a87f1ecc40bc8c6aa5b889fce67410a57a702/src/plugins/platforms/windows/qwindowscontext.cpp#L1546
                     // Qt needs to refer to the WM_NCCALCSIZE message data that hasn't been
                     // processed, so we have to process it after Qt acquires the initial data.
+                    if (isNativeTraceEnabled()) {
+                        const auto clientRect =
+                            msg->wParam ? &(reinterpret_cast<LPNCCALCSIZE_PARAMS>(msg->lParam))->rgrc[0]
+                                        : reinterpret_cast<LPRECT>(msg->lParam);
+                        qInfo().noquote()
+                            << "[QWKNativeTrace] native filter WM_NCCALCSIZE before QWK"
+                            << "wParam=" << msg->wParam
+                            << "proposed=" << traceRect(*clientRect);
+                        traceWindowGeometry("native filter WM_NCCALCSIZE current", msg->hwnd);
+                    }
                     if (lastMessageContext) {
                         LRESULT res;
                         if (lastMessageContext->nonClientCalcSizeHandler(
                                 msg->hwnd, msg->message, msg->wParam, msg->lParam, &res)) {
+                            if (isNativeTraceEnabled()) {
+                                const auto clientRect =
+                                    msg->wParam ? &(reinterpret_cast<LPNCCALCSIZE_PARAMS>(msg->lParam))->rgrc[0]
+                                                : reinterpret_cast<LPRECT>(msg->lParam);
+                                qInfo().noquote()
+                                    << "[QWKNativeTrace] native filter WM_NCCALCSIZE after QWK"
+                                    << "result=" << res
+                                    << "client=" << traceRect(*clientRect);
+                            }
                             *result = decltype(*result)(res);
                             return true;
                         }
@@ -631,6 +736,30 @@ namespace QWK {
         auto ctx = g_wndProcHash->value(hWnd);
         if (!ctx || !ctx->window()) {
             return ::CallWindowProcW(g_qtWindowProc, hWnd, message, wParam, lParam);
+        }
+
+        switch (message) {
+            case WM_WINDOWPOSCHANGING:
+                traceWindowPosMessage("hook WM_WINDOWPOSCHANGING", hWnd,
+                                      reinterpret_cast<const WINDOWPOS *>(lParam));
+                break;
+            case WM_WINDOWPOSCHANGED:
+                traceWindowPosMessage("hook WM_WINDOWPOSCHANGED", hWnd,
+                                      reinterpret_cast<const WINDOWPOS *>(lParam));
+                break;
+            case WM_NCCALCSIZE:
+                if (isNativeTraceEnabled()) {
+                    const auto clientRect =
+                        wParam ? &(reinterpret_cast<LPNCCALCSIZE_PARAMS>(lParam))->rgrc[0]
+                               : reinterpret_cast<LPRECT>(lParam);
+                    qInfo().noquote() << "[QWKNativeTrace] hook WM_NCCALCSIZE"
+                                      << "wParam=" << wParam
+                                      << "proposed=" << traceRect(*clientRect);
+                    traceWindowGeometry("hook WM_NCCALCSIZE current", hWnd);
+                }
+                break;
+            default:
+                break;
         }
 
         WindowsNativeEventFilter::lastMessageContext = ctx;
@@ -2170,6 +2299,17 @@ namespace QWK {
 
         const auto clientRect = wParam ? &(reinterpret_cast<LPNCCALCSIZE_PARAMS>(lParam))->rgrc[0]
                                        : reinterpret_cast<LPRECT>(lParam);
+        const RECT traceInitialClientRect = *clientRect;
+        if (isNativeTraceEnabled()) {
+            qInfo().noquote() << "[QWKNativeTrace] nonClientCalcSize begin"
+                              << "wParam=" << wParam
+                              << "input=" << traceRect(traceInitialClientRect)
+                              << "titleBarHeight=" << getTitleBarHeight(hWnd)
+                              << "resizeBorder=" << getResizeBorderThickness(hWnd)
+                              << "visibleFrameBorder=" << getWindowFrameBorderThickness(hWnd)
+                              << "systemBorder=" << isSystemBorderEnabled()
+                              << "win11OrGreater=" << isWin11OrGreater();
+        }
         // This is a workaround for the resize flicker when the window is painting by D3D or Vulkan.
         // (OpenGL doesn't flicker at all so we skip it to avoid strange things from happening)
         // According to my local experiments, it can greatly reduce the resize flicker if you disable
@@ -2216,8 +2356,18 @@ namespace QWK {
             // we can't use that solution.
             const LRESULT originalResult = ::DefWindowProcW(hWnd, WM_NCCALCSIZE, wParam, lParam);
             if (originalResult != 0) {
+                if (isNativeTraceEnabled()) {
+                    qInfo().noquote() << "[QWKNativeTrace] nonClientCalcSize DefWindowProc returned"
+                                      << originalResult
+                                      << "client=" << traceRect(*clientRect);
+                }
                 *result = originalResult;
                 return true;
+            }
+            if (isNativeTraceEnabled()) {
+                qInfo().noquote() << "[QWKNativeTrace] nonClientCalcSize after DefWindowProc"
+                                  << "originalTop=" << originalTop
+                                  << "client=" << traceRect(*clientRect);
             }
 
             // Re-apply the original top from before the size of the default frame was
@@ -2347,6 +2497,15 @@ namespace QWK {
 
         // https://github.com/chromium/chromium/blob/5d297da3cf2a642e9ace2b23fed097370bc70814/ui/views/win/hwnd_message_handler.cc#L2330
         // Do not return WVR_REDRAW otherwise child HWNDs will be mispositioned.
+        if (isNativeTraceEnabled()) {
+            qInfo().noquote() << "[QWKNativeTrace] nonClientCalcSize end"
+                              << "input=" << traceRect(traceInitialClientRect)
+                              << "output=" << traceRect(*clientRect)
+                              << "deltaLeft=" << clientRect->left - traceInitialClientRect.left
+                              << "deltaTop=" << clientRect->top - traceInitialClientRect.top
+                              << "deltaRight=" << clientRect->right - traceInitialClientRect.right
+                              << "deltaBottom=" << clientRect->bottom - traceInitialClientRect.bottom;
+        }
         *result = FALSE;
         return true;
     }

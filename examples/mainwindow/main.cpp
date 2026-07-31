@@ -26,6 +26,12 @@ int main(int argc, char *argv[]) {
 
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     QApplication a(argc, argv);
+    if (qEnvironmentVariableIsSet("QWK_PIN_DRIFT_TEST")) {
+        qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& message) {
+            fprintf(stderr, "%s\n", message.toLocal8Bit().constData());
+            fflush(stderr);
+            });
+    }
 
 #ifdef Q_OS_LINUX
     // KDE Breeze calls QMainWindow::menuBar() while polishing the window. When a custom title bar
